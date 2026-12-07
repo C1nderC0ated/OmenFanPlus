@@ -11,13 +11,19 @@ namespace OmenFanPlus.Services
         /// <summary>The purple of the app icon.</summary>
         public static readonly Color Accent = Color.FromArgb(150, 24, 235);
 
+        /// <summary>The number the icon shows for a temperature: whole °C, kept to three digits.</summary>
+        public static string Label(float temperature) =>
+            Math.Clamp((int)Math.Round(temperature), 0, 999).ToString(CultureInfo.InvariantCulture);
+
         /// <summary>A square icon of the given pixel size showing the temperature (°C, rounded).</summary>
-        public static Bitmap Render(float temperature, int size)
+        public static Bitmap Render(float temperature, int size) => Render(Label(temperature), size);
+
+        /// <summary>A square icon of the given pixel size showing the label (see <see cref="Label"/>).</summary>
+        public static Bitmap Render(string text, int size)
         {
             if (size < 8)
                 throw new ArgumentOutOfRangeException(nameof(size), size, "too small for digits");
 
-            var text = Math.Clamp((int)Math.Round(temperature), 0, 999).ToString(CultureInfo.InvariantCulture);
             var bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
             try
             {

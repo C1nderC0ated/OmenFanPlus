@@ -64,6 +64,8 @@ namespace OmenFanPlus
                 return 2;
             }
 
+            // Which way each temperature is read (and when that changes) goes into the log.
+            TemperatureService.Message += AppLog.Info;
             try
             {
                 TemperatureService.Open();

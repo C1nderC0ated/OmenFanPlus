@@ -4,6 +4,16 @@ OmenFanPlus is a lightweight tray app for HP OMEN laptops: thermal modes, fan co
 
 It continues **OMEN Hub Lighter Plus** ([P2GR/OmenHubLighterPlus](https://github.com/P2GR/OmenHubLighterPlus)), which extended **OMEN Hub Light** by determ1ne: an opensource and lightweight substitute for a series programs from HP, based on reverse engineering and keeping a similar architecture to HP's programs.
 
+## What's new in 2.4 (December 2026)
+
+Nothing new to click: this version does the same work with less. Sitting in the tray with the popup closed, on the OMEN 15-dc1xxx (i5-9300H, RTX 2060, PawnIO installed) on the charger, 2.3.0 used 1.27 ms of CPU time per second and 2.4.0 uses 0.39 ms. [What a tray tick costs](#what-a-tray-tick-costs) has the breakdown and how it was measured.
+
+- **The CPU temperature is one register read.** LibreHardwareMonitor can only refresh a processor as a whole: every core's temperature, clock and voltage, and the power counters, about 80 ms and 0.5 ms of CPU time per reading. The app shows one number, the package temperature, so on Intel processors with PawnIO it now reads that one register itself, in about 0.1 ms. It starts doing so only after its own reading has matched the library's three times, and goes back to the library whenever a read fails; the log says which is in use.
+- **Without PawnIO, the ACPI thermal zone comes from the performance counter itself** (PDH) rather than through WMI: about 0.1 ms of CPU time per reading, where the WMI query took about 5 ms in the app plus 1 to 3 ms in `WmiPrvSE.exe`. The first readings are checked against WMI, which stays the fallback.
+- **The GPU is asked once a minute while only the tray tooltip shows its temperature** (it was every 15 s), and again as soon as the pointer is on the tray icon. The library refreshes a GPU as a whole too, about 10 ms of CPU time on the RTX 2060, which was close to half of everything the app did while idle. Auto mode, the custom curve and the popup keep their own intervals.
+- **Each tray icon is drawn once.** The icon for a temperature is kept and reused, and the shell is only handed another one when the number changes.
+- A CPU reading left over from an earlier update is no longer taken for a current one: when neither the package nor any core answers, the library keeps its last "Core Max", and the app now turns to the ACPI thermal zone instead.
+
 ## What's new in 2.3 (November 2026)
 
 - **Runs on .NET 11.** The app is still built for .NET 10 but now starts on the newest .NET installed, so it uses .NET 11 as soon as the .NET 11 Desktop Runtime is on the PC and keeps working where only .NET 10 is. Microsoft supports both until November 2028 (10 is the long-term release, 11 the current one), and the tests run on both. The first line the app logs at startup says which one it is running on.
@@ -127,7 +137,7 @@ But if you want, you can easily port what you need, because the fundamental chor
 
 I was able to find most of what I need by decompiling `HP.Omen.Background.FanControlBg.dll` using [dotPeek](https://www.jetbrains.com/decompiler/) and then going to `HP.Omen.Core.Common.OmenHsaClient`.
 
-Build with `dotnet build OmenFanPlus.sln -c Release`. `dotnet test OmenFanPlus.sln -c Release` runs the xUnit tests in `tests\OmenFanPlus.Tests` (curve maths, capability decisions, the Auto mode's profile selection, update-check logic, the install-path rule; nothing in them touches the BIOS). Like the app, they run on the newest .NET installed; set `DOTNET_ROLL_FORWARD=Minor` to pin them to .NET 10. The release workflow runs them on .NET 10 and on .NET 11. `tests\Test-InstallScript.ps1` checks `install.ps1` without running it: its bytes, that it parses, that the install-folder guard refuses the wrong folders, and that the guard runs before anything else.
+Build with `dotnet build OmenFanPlus.sln -c Release`. `dotnet test OmenFanPlus.sln -c Release` runs the xUnit tests in `tests\OmenFanPlus.Tests` (curve maths, capability decisions, the Auto mode's profile selection, the rules for which temperature reading is believed, the tray icon cache, update-check logic, the install-path rule; nothing in them touches the BIOS or a sensor). Like the app, they run on the newest .NET installed; set `DOTNET_ROLL_FORWARD=Minor` to pin them to .NET 10. The release workflow runs them on .NET 10 and on .NET 11. `tests\Test-InstallScript.ps1` checks `install.ps1` without running it: its bytes, that it parses, that the install-folder guard refuses the wrong folders, and that the guard runs before anything else.
 
 Projects: `OmenFanPlus` (the app), `OmenFanPlus.Hp` (HP BIOS WMI access, reverse-engineered from OMEN Gaming Hub) and `OmenFanPlus.Lib` (temperatures). The original repository's OmenDriverPatcher (a C++ tool that patched HP's services) and EventWatcher console tool were removed in 2.0; they are still in the git history on `main`.
 
@@ -163,6 +173,29 @@ If you installed the runtime or PawnIO through Chocolatey or winget, the app sti
 A new version may need a newer .NET than the PC has. Once the zip is verified, the app reads the `OmenFanPlus.runtimeconfig.json` inside it. If no installed Desktop Runtime can start that version, the dialog asks whether to install the newest Desktop Runtime of the .NET version it asks for as well; on Yes the installer is fetched from Microsoft, verified like any other, and run first in the same script. The script checks again that such a runtime is there before it replaces a single file, and otherwise keeps the installed version and says so. On No, or if the runtime can't be found at Microsoft, nothing is installed. *Install updates automatically* never installs such a version: a new .NET version is only installed when you ask, so the automatic check says what is needed and leaves it to the dialog (and, like any failed attempt, says so at most once a day).
 
 Cutting a release (maintainers): bump `<Version>` in `OmenFanPlus/OmenFanPlus.csproj`, commit, then `git tag v2.1.0 && git push --tags` with the matching number. The [release workflow](.github/workflows/release.yml) refuses a tag that doesn't match the project version, runs the tests on .NET 10 and on .NET 11, publishes the app, zips it as `OmenFanPlus-2.1.0-win-x64.zip`, writes `SHA256SUMS.txt` and creates the GitHub release with both. Keeping the version in the project file means a copy built from source carries the release's number and is never "updated" to an older release. A release that raises the .NET version the app is built for (a new `TargetFramework`) is safe for copies from 2.3.0 on, which ask for the runtime and install it first; copies older than 2.3.0 update without that step and then show Microsoft's "install .NET" prompt until the runtime is installed, so say so in the release notes.
+
+### What a tray tick costs
+
+With the temperature in the tray icon, the app wakes every 3 s to read it. The figures below are from the OMEN 15-dc1xxx (i5-9300H, RTX 2060, PawnIO installed, .NET 11), on the charger with the popup closed and a plain thermal mode, over five minutes for each version. CPU time comes from the cycle counters of the process and of its UI thread; 2.3.0 had been running for two days, 2.4.0 for ten minutes (a run taken three minutes after its start also held about 0.14 s of one-off start-up work).
+
+| | 2.3.0 | 2.4.0 |
+| --- | --- | --- |
+| CPU time per second, the whole app | 1.27 ms | 0.39 ms |
+| A tick without a GPU query | 2.07 ms (0.89 ms of it on the UI thread) | 0.51 ms (0.22 ms) |
+| A tick with a GPU query | 12.8 ms | 13.0 ms |
+| GPU queries in five minutes | 16 | 5 |
+
+What one reading costs, from a test program on the same laptop (CPU time is the calling thread's, except for WMI, whose work is spread over several threads of the app):
+
+| | Before | 2.4.0 |
+| --- | --- | --- |
+| CPU temperature, Intel with PawnIO | the library's processor update: about 80 ms, 0.5 ms of CPU time | one register: about 0.1 ms |
+| ACPI thermal zone (no PawnIO) | WMI: about 23 ms, about 5 ms of CPU time in the app and 1 to 3 ms in `WmiPrvSE.exe` | PDH: about 7 ms, 0.1 ms of CPU time |
+| Tray icon for another number | drawn and handed to the shell: 0.6 to 1.1 ms | taken from the cache: 0.1 to 0.2 ms |
+
+This laptop has PawnIO, so the app itself never takes the ACPI path here; that row is the test program only, which also read both ways side by side: the same value in 80 of 80 readings.
+
+Neither shortcut is taken on trust. The register read is held against the library's own reading until the two have agreed three times within 5 °C (readings a millisecond apart differ by up to 4 °C under bursty load), in at most ten readings; the PDH reading is held against WMI's until they have agreed twice within 2 °C, in at most six. The log says when each takes over. After that, a read that fails goes through the library or WMI for that reading, and three failures in a row start the comparing again (twice at most; then the shortcut is dropped until the app is started again). AMD processors, and the way a GPU is read, are as they were.
 
 ### Custom curve scale (boards with manual fan control)
 

@@ -3,7 +3,6 @@ using OmenFanPlus.Lib;
 using OmenFanPlus.Properties;
 using OmenFanPlus.Services;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using WindowsInput;
 using WindowsInput.Events;
 
@@ -17,12 +16,18 @@ namespace OmenFanPlus.Forms
         private readonly FormPopup popup;
         private readonly UpdateCheck _updates = new();
 
-        // The tray icon showing the CPU temperature: redrawn every few seconds from a thread-pool read.
+        // The tray icon showing the CPU temperature: read every few seconds on a thread-pool thread; the shell is
+        // only given another icon when the number changes.
         private static readonly TimeSpan TrayRefresh = TimeSpan.FromSeconds(3);
+        // With the pointer on the icon, the temperatures are read again at most this often (the popup's pace).
+        private const long HoverRefreshMs = 2000;
         private readonly System.Windows.Forms.Timer _trayTimer = new();
+        private readonly TrayIconCache _trayIcons = new();
         private readonly Icon? _baseIcon;
-        private IntPtr _trayIconHandle;
+        private bool _trayClosed;
         private int _trayBusy;
+        private int _hoverPending;
+        private long _lastHoverRefresh;
         private TemperatureReading? _lastReading;
 
         internal BackgroundForm(FanModeController fanModes)
@@ -41,7 +46,10 @@ namespace OmenFanPlus.Forms
             {
                 _updates.Dispose();
                 _trayTimer.Stop();
+                // The shell must not be left showing an icon whose handle is about to be destroyed.
+                _trayClosed = true;
                 ShowBaseIcon();
+                _trayIcons.Dispose();
             };
 
             // What the update script did while the app was closed, shown once the tray icon is up.
@@ -66,13 +74,14 @@ namespace OmenFanPlus.Forms
             };
 
             _trayTimer.Interval = (int)TrayRefresh.TotalMilliseconds;
-            _trayTimer.Tick += (sender, e) => RefreshTray();
+            _trayTimer.Tick += (sender, e) => RefreshTray(TemperatureService.GpuIntervalTooltip);
+            TaskbarNotifyIcon.MouseMove += (sender, e) => TrayHovered();
             if (Settings.Default.TrayShowsTemperature)
             {
                 // The first reading arrives through BeginInvoke, which needs the window handle to exist already.
                 CreateHandle();
                 _trayTimer.Start();
-                RefreshTray();
+                RefreshTray(TemperatureService.GpuIntervalTooltip);
             }
 
             Shown += (sender, e) =>
@@ -154,12 +163,14 @@ namespace OmenFanPlus.Forms
                 if (trayTemperature.Checked)
                 {
                     _trayTimer.Start();
-                    RefreshTray();
+                    RefreshTray(TemperatureService.GpuIntervalTooltip);
                 }
                 else
                 {
                     _trayTimer.Stop();
+                    Interlocked.Exchange(ref _hoverPending, 0);
                     ShowBaseIcon();
+                    _trayIcons.Clear();
                     UpdateTrayText();
                 }
             };
@@ -302,17 +313,26 @@ namespace OmenFanPlus.Forms
 
         // ---- the tray icon and its tooltip ---------------------------------------------------------------
 
-        private void RefreshTray()
+        /// <param name="gpuMaxAge">
+        /// How old the GPU temperature in the tooltip may be: a minute on the timer, since nobody sees it until
+        /// the pointer is on the icon and a GPU query costs far more than the rest of a tick; the popup's
+        /// interval once the pointer is there.
+        /// </param>
+        /// <returns>False if a reading was already under way, so this one didn't start.</returns>
+        private bool RefreshTray(TimeSpan gpuMaxAge)
         {
             if (Interlocked.Exchange(ref _trayBusy, 1) == 1)
-                return;
+                return false;
 
             Task.Run(() =>
             {
                 try
                 {
-                    // The background GPU interval: an NVAPI query every few seconds can keep a hybrid dGPU awake.
-                    var reading = TemperatureService.Read(TemperatureService.GpuIntervalBackground);
+                    var reading = TemperatureService.Read(gpuMaxAge);
+                    // The pointer reached the icon while this reading was under way: read once more with the
+                    // GPU brought up to date. (A request that arrives after this check waits for the next tick.)
+                    if (Interlocked.Exchange(ref _hoverPending, 0) == 1)
+                        reading = TemperatureService.Read(TemperatureService.GpuIntervalVisible);
                     if (IsHandleCreated && !IsDisposed)
                     {
                         BeginInvoke(() =>
@@ -336,10 +356,29 @@ namespace OmenFanPlus.Forms
                     Interlocked.Exchange(ref _trayBusy, 0);
                 }
             });
+            return true;
+        }
+
+        // The pointer is on the tray icon, so the tooltip is about to show: read both temperatures again now
+        // rather than at the next tick. An extra to the timer; nothing depends on it.
+        private void TrayHovered()
+        {
+            var now = Environment.TickCount64;
+            if (_trayClosed || now - _lastHoverRefresh < HoverRefreshMs || !Settings.Default.TrayShowsTemperature)
+                return;
+
+            _lastHoverRefresh = now;
+            // With a reading already under way, leave the request for that reading to pick up when it is done:
+            // a pointer that has come to rest on the icon sends nothing more to ask again.
+            if (!RefreshTray(TemperatureService.GpuIntervalVisible))
+                Interlocked.Exchange(ref _hoverPending, 1);
         }
 
         private void UpdateTrayIcon(TemperatureReading reading)
         {
+            if (_trayClosed)
+                return;
+
             if (!Settings.Default.TrayShowsTemperature || reading.Cpu is not float cpu)
             {
                 ShowBaseIcon();
@@ -350,12 +389,10 @@ namespace OmenFanPlus.Forms
             {
                 // The shell's small icon size follows the display scaling, so the digits stay sharp at 125 %+.
                 var size = Math.Max(16, SystemInformation.SmallIconSize.Width);
-                using var bitmap = TrayIconRenderer.Render(cpu, size);
-                var handle = bitmap.GetHicon();
-                using (var icon = Icon.FromHandle(handle))
-                    TaskbarNotifyIcon.Icon = icon; // the shell keeps its own copy
-                ReleaseTrayIconHandle();
-                _trayIconHandle = handle;
+                // The same Icon for as long as the number and the size stay the same; the shell hears nothing then.
+                var icon = _trayIcons.Get(TrayIconRenderer.Label(cpu), size);
+                if (!ReferenceEquals(TaskbarNotifyIcon.Icon, icon))
+                    TaskbarNotifyIcon.Icon = icon;
             }
             catch (Exception ex)
             {
@@ -364,25 +401,12 @@ namespace OmenFanPlus.Forms
             }
         }
 
+        // The cache keeps its icons; whoever no longer needs them clears it after this.
         private void ShowBaseIcon()
         {
             if (!ReferenceEquals(TaskbarNotifyIcon.Icon, _baseIcon))
                 TaskbarNotifyIcon.Icon = _baseIcon;
-            ReleaseTrayIconHandle();
         }
-
-        // Bitmap.GetHicon hands out a GDI handle the caller must destroy, once the shell no longer shows it.
-        private void ReleaseTrayIconHandle()
-        {
-            if (_trayIconHandle != IntPtr.Zero)
-            {
-                DestroyIcon(_trayIconHandle);
-                _trayIconHandle = IntPtr.Zero;
-            }
-        }
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool DestroyIcon(IntPtr handle);
 
         private void UpdateTrayText()
         {

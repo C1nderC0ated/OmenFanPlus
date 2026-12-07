@@ -16,7 +16,7 @@
 		     keeps working where only .NET 10 is. Tested on both (see DotNetRuntimes.cs and the release workflow). -->
 		<RollForward>LatestMajor</RollForward>
 		<!-- The one place the version lives: a release tag must be "v" + this (the release workflow checks). -->
-		<Version>2.3.0</Version>
+		<Version>2.4.0</Version>
 		<Product>OmenFanPlus</Product>
 		<!-- Keep the version shown in the app as "2.0.0" rather than "2.0.0+<commit>". -->
 		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
